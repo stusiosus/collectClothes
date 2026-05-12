@@ -138,20 +138,36 @@ class VintedPlaywrightScraper:
                     if (ratingContainer) {
                         const ariaLabel = ratingContainer.getAttribute('aria-label');
                         if (ariaLabel) {
-                            const ratingMatch = ariaLabel.match(/(\d+)/);
-                            if (ratingMatch) info.rating_text = parseFloat(ratingMatch[1]);
+                            // Format is usually "4.5 out of 5 stars" or similar
+                            const ratingMatch = ariaLabel.match(/([\\d[\\.,]+)\\s*(?:out of|von|von)\\s*5/i);
+                            if (ratingMatch) info.rating_text = parseFloat(ratingMatch[1].replace(',', '.'));
+                            
+                            // Count match for reviews
+                            const countMatch = ariaLabel.match(/(\\d+)\\s*(?:ratings|reviews|Bewertungen)/i);
+                            if (countMatch) info.rating_count = parseInt(countMatch[1]);
                         }
+                        
+                        // Fallback 1: Count stars manually if rating_text is missing
                         if (!info.rating_text) {
                             info.rating_text = ratingContainer.querySelectorAll('.web_ui__Star__filled, [class*="Star__filled"]').length;
                         }
-                        const spans = ratingContainer.querySelectorAll('span');
-                        if (spans.length > 0) {
-                            const lastSpan = spans[spans.length - 1];
-                            const countMatch = lastSpan.innerText.match(/(\d+)/);
-                            info.rating_count = countMatch ? parseInt(countMatch[1]) : 0;
-                        } else {
-                            info.rating_count = 0;
+                        
+                        // Fallback 2: Find the count span
+                        if (!info.rating_count) {
+                            const spans = ratingContainer.querySelectorAll('span');
+                            for (let i = spans.length - 1; i >= 0; i--) {
+                                const text = spans[i].innerText.trim();
+                                const m = text.match(/(\\d+)/);
+                                if (m) {
+                                    info.rating_count = parseInt(m[1]);
+                                    break;
+                                }
+                            }
                         }
+                    } else {
+                        // No rating container means 0 ratings
+                        info.rating_text = 0.0;
+                        info.rating_count = 0;
                     }
                     return info;
                 }""")
