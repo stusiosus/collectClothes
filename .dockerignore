@@ -1,0 +1,20 @@
+# Development
+venv/
+.venv/
+__pycache__/
+*.pyc
+.git/
+.gitignore
+
+# Scratch and diagnostic files
+scratch/
+test_*.py
+diag_*.txt
+
+# Logs and local data
+logs/
+seen_items.txt
+.env
+
+# MacOS junk
+.DS_Store

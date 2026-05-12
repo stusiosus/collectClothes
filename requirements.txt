@@ -1,0 +1,12 @@
+requests
+pillow
+opencv-python
+numpy
+python-telegram-bot
+cloudscraper
+beautifulsoup4
+playwright
+playwright-stealth
+pyzbar
+pytesseract
+python-dotenv

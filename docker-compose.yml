@@ -1,0 +1,17 @@
+version: '3.8'
+
+services:
+  vinted-bot:
+    build: .
+    container_name: vinted_authenticity_bot
+    restart: always
+    env_file:
+      - .env
+    volumes:
+      - ./seen_items.txt:/app/seen_items.txt
+      - ./logs:/app/logs
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10mb"
+        max-file: "3"
