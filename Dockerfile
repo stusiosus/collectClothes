@@ -31,8 +31,8 @@ RUN playwright install-deps chromium
 # Copy the rest of the application code
 COPY . .
 
-# Create the seen_items.txt if it doesn't exist to ensure volume mounting works
-RUN touch seen_items.txt
+# Mount points for persistent state and logs
+RUN mkdir -p /app/data /app/logs
 
 # Start the bot
 CMD ["python", "main.py"]

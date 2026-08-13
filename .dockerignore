@@ -13,7 +13,8 @@ diag_*.txt
 
 # Logs and local data
 logs/
-seen_items.txt
+data/
+bot.lock
 .env
 
 # MacOS junk

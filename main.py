@@ -1,115 +1,262 @@
-import time
 import logging
+import logging.handlers
 import os
-from browser_scraper import VintedPlaywrightScraper
-from authenticity import verify_certilogo
-from notifier import send_vinted_alert
-from config import VINTED_URL, POLL_INTERVAL, SEEN_ITEMS_FILE, MIN_SELLER_RATING, MIN_SELLER_RATING_COUNT
+import signal
+import sys
+import time
+from collections import deque
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+from config import (
+    ITEMS_PER_SEARCH,
+    LOG_FILE,
+    MAX_ALERTS_PER_SEARCH,
+    MAX_ALERTS_PER_SELLER,
+    MAX_QUIET_ALERTS_PER_SEARCH,
+    MAX_SEEN_ITEMS,
+    POLL_INTERVAL,
+    PRICE_INDEX_FILE,
+    PRICE_INDEX_SAMPLE,
+    PRICE_INDEX_TTL,
+    PRIMED_SEARCHES_FILE,
+    QUIET_THRESHOLD,
+    REQUEST_INTERVAL,
+    SEARCHES,
+    SEEN_ITEMS_FILE,
+    SHADOW_LOG_FILE,
+    SILENT_FIRST_ROUND,
+    VINTED_BASE_URL,
 )
+from notifier import send_vinted_alert
+from pricing import PriceIndex
+from scoring import (
+    MAX_SELLER_POINTS,
+    QUIET,
+    REJECT,
+    evaluate_listing,
+    evaluate_seller,
+    item_age_hours,
+    price_delta_pct,
+    verdict_for,
+)
+from shadow_log import ShadowLog
+from state import InstanceLock, PrimedSearches, SeenStore
+from vinted_api import VintedApiClient, VintedBlocked, seller_stats
+
 logger = logging.getLogger("VintedBot")
 
-def load_seen_items():
-    if os.path.exists(SEEN_ITEMS_FILE):
-        with open(SEEN_ITEMS_FILE, 'r') as f:
-            return set(line.strip() for line in f if line.strip())
-    return set()
+_running = True
 
-def save_seen_item(item_id):
-    with open(SEEN_ITEMS_FILE, 'a') as f:
-        f.write(f"{item_id}\n")
+
+def setup_logging():
+    handlers = [logging.StreamHandler(sys.stdout)]
+    try:
+        log_dir = os.path.dirname(LOG_FILE)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        handlers.append(logging.handlers.RotatingFileHandler(
+            LOG_FILE, maxBytes=5_000_000, backupCount=3))
+    except OSError as err:
+        print(f"File logging disabled: {err}")
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        handlers=handlers,
+    )
+
+
+def handle_signal(signum, _frame):
+    global _running
+    logger.info(f"Received signal {signum}, shutting down after this round...")
+    _running = False
+
+
+def log_decision(log, search, item, assessment, verdict, stats, user=None):
+    delta, price = price_delta_pct(item, stats)
+    age = item_age_hours(item)
+    login, stars, count = seller_stats(user) if user else (None, "", "")
+    rejected = [assessment.rejected] if assessment.rejected else []
+    reasons = assessment.reasons + rejected
+    log.write(
+        search=search["name"],
+        verdict=verdict,
+        score=assessment.points,
+        item_id=item.get("id"),
+        title=item.get("title"),
+        price=price,
+        median=(stats or {}).get("median"),
+        delta_pct=delta,
+        age_h=round(age, 1) if age is not None else "",
+        photos=len(item.get("photos") or []),
+        favourites=item.get("favourite_count"),
+        seller=login or (item.get("user") or {}).get("login"),
+        stars=stars,
+        feedback=count,
+        reasons="; ".join(reasons),
+        penalties="; ".join(assessment.penalties + rejected),
+        url=item.get("url"),
+    )
+
+
+def process_search(client, search, store, seen_titles, priming, index, log):
+    """Handles one search. Returns (loud alerts, quiet alerts)."""
+    items = client.search_items(search, per_page=ITEMS_PER_SEARCH)
+    logger.info(f"[{search['name']}] {len(items)} items on page 1")
+
+    # API returns newest first - alert in chronological order.
+    fresh = [i for i in reversed(items) if str(i.get("id")) not in store]
+    for item in fresh:
+        store.add(str(item.get("id")))  # mark first, so nothing is ever repeated
+
+    if priming:
+        if fresh:
+            logger.info(f"[{search['name']}] first round: recorded {len(fresh)} existing items")
+        return 0, 0
+
+    stats = index.stats_for(search)
+    loud = quiet = 0
+    per_seller = {}
+
+    for item in fresh:
+        item_id = str(item.get("id"))
+        title = (item.get("title") or "").strip()
+        item["search_name"] = search["name"]
+        title_key = title.lower()
+
+        if title_key and title_key in seen_titles:
+            logger.info(f"[{search['name']}] skip {item_id}: duplicate title '{title}'")
+            continue
+
+        # A seller listing the same piece in M/L/XL gets past the title filter.
+        seller_id = (item.get("user") or {}).get("id")
+        if seller_id and per_seller.get(seller_id, 0) >= MAX_ALERTS_PER_SELLER:
+            logger.info(f"[{search['name']}] skip {item_id}: seller already alerted this round")
+            continue
+
+        assessment = evaluate_listing(item, stats)
+        if assessment.rejected:
+            logger.info(f"[{search['name']}] reject {item_id}: {assessment.rejected}")
+            log_decision(log, search, item, assessment, REJECT, stats)
+            continue
+
+        # Skip the seller lookup when even a perfect seller could not lift this
+        # item over the quiet threshold.
+        if assessment.points + MAX_SELLER_POINTS < QUIET_THRESHOLD:
+            logger.info(f"[{search['name']}] skip {item_id}: score {assessment.points} "
+                        f"too low before seller check")
+            log_decision(log, search, item, assessment, REJECT, stats)
+            continue
+
+        try:
+            user = client.get_user((item.get("user") or {}).get("id"))
+        except VintedBlocked as err:
+            logger.warning(f"[{search['name']}] seller lookup failed for {item_id}: {err}")
+            continue
+
+        assessment.merge(evaluate_seller(user))
+        login, stars, count = seller_stats(user)
+        item["user"] = dict(item.get("user") or {},
+                            login=login or (item.get("user") or {}).get("login"),
+                            rating_text=stars, rating_count=count)
+
+        verdict = REJECT if assessment.rejected else verdict_for(assessment.points)
+        log_decision(log, search, item, assessment, verdict, stats, user)
+
+        if verdict == REJECT:
+            logger.info(f"[{search['name']}] reject {item_id} (score {assessment.points}): "
+                        f"{assessment.rejected or 'below threshold'}")
+            continue
+
+        is_quiet = verdict == QUIET
+        if is_quiet and quiet >= MAX_QUIET_ALERTS_PER_SEARCH:
+            continue
+        if not is_quiet and loud >= MAX_ALERTS_PER_SEARCH:
+            logger.info(f"[{search['name']}] alert cap reached")
+            continue
+
+        logger.info(f"[{search['name']}] {verdict.upper()} {item_id} "
+                    f"(score {assessment.points}): {title}")
+        try:
+            sent = send_vinted_alert(item, clg_codes=[], silent=is_quiet,
+                                     score=assessment.points, reasons=assessment.reasons)
+        except Exception as err:
+            logger.error(f"[{search['name']}] alert failed for {item_id}: {err}")
+            sent = False
+
+        if sent:
+            quiet += int(is_quiet)
+            loud += int(not is_quiet)
+            if seller_id:
+                per_seller[seller_id] = per_seller.get(seller_id, 0) + 1
+            if title_key:
+                seen_titles.append(title_key)
+
+    return loud, quiet
+
 
 def main():
-    logger.info("Starting Vinted Authenticity Bot (Docker Ready)...")
-    seen_items = load_seen_items()
-    seen_titles = set() # Secondary filter for duplicate listings
-    logger.info(f"Loaded {len(seen_items)} seen items.")
-    
-    while True:
-        scraper = None
-        try:
-            logger.info("Initializing fresh scraper...")
-            scraper = VintedPlaywrightScraper(headless=True)
-            
-            while True:
+    setup_logging()
+    logger.info(f"Starting Vinted Bot with {len(SEARCHES)} searches...")
+
+    lock = InstanceLock()
+    try:
+        lock.acquire()
+    except RuntimeError as err:
+        logger.error(str(err))
+        return 1
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    store = SeenStore(SEEN_ITEMS_FILE, max_entries=MAX_SEEN_ITEMS)
+    client = VintedApiClient(base_url=VINTED_BASE_URL, min_interval=REQUEST_INTERVAL)
+    index = PriceIndex(client, path=PRICE_INDEX_FILE, ttl=PRICE_INDEX_TTL,
+                       sample_size=PRICE_INDEX_SAMPLE)
+    log = ShadowLog(SHADOW_LOG_FILE)
+    seen_titles = deque(maxlen=200)
+    primed = PrimedSearches(PRIMED_SEARCHES_FILE)
+    blocked_rounds = 0
+
+    try:
+        while _running:
+            round_loud = round_quiet = round_failures = 0
+
+            for search in SEARCHES:
+                if not _running:
+                    break
+                priming = SILENT_FIRST_ROUND and search["name"] not in primed
                 try:
-                    logger.info("Checking for new items...")
-                    items = scraper.get_new_items(VINTED_URL)
-                    
-                    new_count = 0
-                    for item in items[:5]:
-                        item_id = str(item.get("id"))
-                        title = item.get("title", "").strip()
-                        
-                        # Primary ID filter + Secondary Title filter
-                        if item_id not in seen_items and title not in seen_titles:
-                            logger.info(f"New item found: {title} ({item_id})")
-                            
-                            # Get full details
-                            details = scraper.get_item_details(item_id)
-                            
-                            # --- Seller Filter ---
-                            user = details.get("user", {})
-                            login = user.get("login")
-                            
-                            try:
-                                raw_rating = user.get("rating_text")
-                                rating = float(raw_rating) if raw_rating is not None else 0.0
-                                rating_count = int(user.get("rating_count") or 0)
-                            except:
-                                rating, rating_count = 0.0, 0
-                            
-                            # STRICTOR FILTER: Block Unknown or Zero-rated sellers immediately
-                            if not login or login == "Unknown" or rating_count < MIN_SELLER_RATING_COUNT:
-                                logger.info(f"Skipping item {item_id}: Poor seller reputation ({login}, {rating_count} revs)")
-                                seen_items.add(item_id)
-                                save_seen_item(item_id)
-                                continue
-                            
-                            if rating < MIN_SELLER_RATING:
-                                logger.info(f"Skipping item {item_id}: Rating too low ({rating})")
-                                seen_items.add(item_id)
-                                save_seen_item(item_id)
-                                continue
-                            
-                            # --- MARK AS SEEN ---
-                            seen_items.add(item_id)
-                            seen_titles.add(title) # Prevent same title duplicates
-                            save_seen_item(item_id)
-                            
-                            item.update(details)
-                            logger.info(f"Sending alert for {title}...")
-                            
-                            try:
-                                send_vinted_alert(item, clg_codes=[])
-                            except Exception as alert_err:
-                                logger.error(f"Alert failed: {alert_err}")
+                    loud, quiet = process_search(client, search, store, seen_titles,
+                                                 priming, index, log)
+                    round_loud += loud
+                    round_quiet += quiet
+                    primed.add(search["name"])
+                except VintedBlocked as err:
+                    round_failures += 1
+                    logger.error(f"[{search['name']}] {err}")
+                except Exception as err:
+                    round_failures += 1
+                    logger.exception(f"[{search['name']}] unexpected error: {err}")
 
-                            new_count += 1
-                            if len(seen_titles) > 100: seen_titles.pop() # Keep memory clean
-                            time.sleep(1)
-                    
-                    if new_count == 0:
-                        logger.info("No new items.")
-                    
-                    time.sleep(POLL_INTERVAL)
+            if round_failures >= len(SEARCHES):
+                blocked_rounds += 1
+                cooldown = min(900, POLL_INTERVAL * (2 ** blocked_rounds))
+                logger.error(f"All searches failed - cooling down for {cooldown}s")
+            else:
+                blocked_rounds = 0
+                cooldown = POLL_INTERVAL
+                logger.info(f"Round done: {round_loud} alerts, {round_quiet} silent, "
+                            f"{round_failures} failed searches, {len(store)} items seen")
 
-                except Exception as loop_err:
-                    logger.error(f"Error in processing loop: {loop_err}")
-                    if "running event loop" in str(loop_err) or "browser" in str(loop_err).lower():
-                        break # Break to re-initialize scraper
-                    time.sleep(10)
+            slept = 0
+            while _running and slept < cooldown:
+                time.sleep(min(2, cooldown - slept))
+                slept += 2
+    finally:
+        lock.release()
+        logger.info("Bot stopped.")
+    return 0
 
-        except Exception as startup_err:
-            logger.error(f"Scraper startup failed: {startup_err}")
-            time.sleep(20)
-        finally:
-            if scraper:
-                try: scraper.close()
-                except: pass
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
