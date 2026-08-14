@@ -6,7 +6,14 @@ import sys
 import time
 from collections import deque
 
+from certilogo import scan_item
 from config import (
+    CERTILOGO_BONUS,
+    CERTILOGO_BRANDS,
+    CERTILOGO_ENABLED,
+    CERTILOGO_MAX_PHOTOS,
+    CERTILOGO_REQUIRED,
+    CERTILOGO_TIME_BUDGET,
     ITEMS_PER_SEARCH,
     LOG_FILE,
     MAX_ALERTS_PER_SEARCH,
@@ -69,6 +76,11 @@ def handle_signal(signum, _frame):
     global _running
     logger.info(f"Received signal {signum}, shutting down after this round...")
     _running = False
+
+
+def certilogo_relevant(search):
+    """Certilogo tags only exist for some brands - don't download photos for the rest."""
+    return CERTILOGO_ENABLED and any(brand in search["name"] for brand in CERTILOGO_BRANDS)
 
 
 def log_decision(log, search, item, assessment, verdict, stats, user=None):
@@ -153,13 +165,26 @@ def process_search(client, search, store, seen_titles, priming, index, log):
             logger.warning(f"[{search['name']}] seller lookup failed for {item_id}: {err}")
             continue
 
-        assessment.merge(evaluate_seller(user))
+        assessment.merge(evaluate_seller(user, search.get("blocked_countries") or []))
         login, stars, count = seller_stats(user)
         item["user"] = dict(item.get("user") or {},
                             login=login or (item.get("user") or {}).get("login"),
                             rating_text=stars, rating_count=count)
 
         verdict = REJECT if assessment.rejected else verdict_for(assessment.points)
+
+        # Only worth the photo downloads once an item is heading for an alert.
+        clg = None
+        if verdict != REJECT and certilogo_relevant(search):
+            clg = scan_item(item, max_photos=CERTILOGO_MAX_PHOTOS,
+                            time_budget=CERTILOGO_TIME_BUDGET)
+            if clg:
+                assessment.add(CERTILOGO_BONUS, f"Certilogo-Code {clg['code']} in Foto "
+                                                f"{clg['photo_index']}")
+                verdict = verdict_for(assessment.points)
+            elif CERTILOGO_REQUIRED:
+                verdict = QUIET  # loud channel reserved for verified pieces
+
         log_decision(log, search, item, assessment, verdict, stats, user)
 
         if verdict == REJECT:
@@ -177,7 +202,8 @@ def process_search(client, search, store, seen_titles, priming, index, log):
         logger.info(f"[{search['name']}] {verdict.upper()} {item_id} "
                     f"(score {assessment.points}): {title}")
         try:
-            sent = send_vinted_alert(item, clg_codes=[], silent=is_quiet,
+            sent = send_vinted_alert(item, clg_codes=[clg["code"]] if clg else [],
+                                     silent=is_quiet,
                                      score=assessment.points, reasons=assessment.reasons)
         except Exception as err:
             logger.error(f"[{search['name']}] alert failed for {item_id}: {err}")

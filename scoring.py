@@ -21,6 +21,7 @@ from config import (
     MIN_SELLER_RATING,
     MIN_SELLER_RATING_COUNT,
     QUIET_THRESHOLD,
+    REJECT_SELLERS_WITHOUT_RATINGS,
     TOO_CHEAP_RATIO,
 )
 from pricing import item_total_price
@@ -174,7 +175,7 @@ def evaluate_listing(item, stats):
     return result
 
 
-def evaluate_seller(user):
+def evaluate_seller(user, blocked_countries=()):
     """Judges the seller payload from /api/v2/users/<id>."""
     result = Assessment()
     if not user:
@@ -187,6 +188,11 @@ def evaluate_seller(user):
         result.reject("Account gesperrt")
         return result
 
+    country = (user.get("country_code") or user.get("country_iso_code") or "").upper()
+    if country and country in {c.upper() for c in blocked_countries}:
+        result.reject(f"Verkäuferland {user.get('country_title_local') or country} gesperrt")
+        return result
+
     try:
         reputation = float(user.get("feedback_reputation") or 0.0)
     except (TypeError, ValueError):
@@ -194,6 +200,10 @@ def evaluate_seller(user):
     stars = round(reputation * 5, 2) if reputation <= 1 else round(reputation, 2)
     count = int(user.get("feedback_count") or 0)
     negative = int(user.get("negative_feedback_count") or 0)
+
+    if count == 0 and REJECT_SELLERS_WITHOUT_RATINGS:
+        result.reject("Verkäufer ohne jede Bewertung")
+        return result
 
     if count >= MIN_SELLER_RATING_COUNT and stars < MIN_SELLER_RATING:
         result.reject(f"Bewertung {stars}★ bei {count} Bewertungen")
@@ -214,8 +224,7 @@ def evaluate_seller(user):
     elif count >= 5:
         result.add(2, f"{stars}★ / {count} Bew.")
     elif count == 0:
-        # Brand new account + luxury brand + far below market is the classic
-        # fake shop pattern, so this has to weigh more than "few ratings".
+        # Only reached when REJECT_SELLERS_WITHOUT_RATINGS is switched off.
         result.add(-18, "Verkäufer ohne Bewertungen")
     else:
         result.add(-12, f"nur {count} Bewertungen")

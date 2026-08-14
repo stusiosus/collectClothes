@@ -26,6 +26,16 @@ STATUS_IDS = [2, 3]         # Sehr gut / Gut
 CURRENCY = "EUR"
 
 
+# Per brand blocked seller countries (ISO code, e.g. "FR").
+# Bei Stone Island und C.P. Company haeufen sich Faelschungen aus Frankreich,
+# darum dort hart gesperrt. Fred Perry ist unauffaellig und bleibt offen.
+BLOCKED_COUNTRIES = {
+    "Stone Island": ["FR"],
+    "C.P. Company": ["FR"],
+    "Fred Perry": [],
+}
+
+
 def _search(brand, category, price_from, price_to):
     """Builds one search definition (brand x category x price range)."""
     return {
@@ -37,6 +47,7 @@ def _search(brand, category, price_from, price_to):
         "price_from": price_from,
         "price_to": price_to,
         "currency": CURRENCY,
+        "blocked_countries": BLOCKED_COUNTRIES.get(brand, []),
     }
 
 
@@ -84,6 +95,7 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID_HERE")
 # borderline listing lands in the silent channel instead of being thrown away.
 MIN_SELLER_RATING = 4.0       # Rejected only if the seller has enough ratings
 MIN_SELLER_RATING_COUNT = 10  # ...this many. Fewer ratings only cost points.
+REJECT_SELLERS_WITHOUT_RATINGS = True  # 0 Bewertungen = raus, kein Alert
 
 # --- Bargain scoring --------------------------------------------------------
 LOUD_THRESHOLD = 50     # >= this: normal alert with notification
@@ -98,6 +110,16 @@ PRICE_INDEX_SAMPLE = 96       # Listings sampled per search for the median
 # Every decision (also the rejections) is logged here, so thresholds can be
 # tuned on data instead of on gut feeling.
 SHADOW_LOG_FILE = os.environ.get("SHADOW_LOG_FILE", "data/shadow_log.csv")
+
+# --- Certilogo ---------------------------------------------------------------
+# Scannt die Fotos eines Treffers nach dem Certilogo-QR-Code. Laeuft nur fuer
+# Artikel, die es ohnehin in einen der beiden Alert-Kanaele geschafft haben.
+CERTILOGO_ENABLED = True
+CERTILOGO_BRANDS = ["Stone Island", "C.P. Company"]  # Fred Perry nutzt kein Certilogo
+CERTILOGO_BONUS = 15          # Punkte, wenn ein Code gefunden wurde
+CERTILOGO_MAX_PHOTOS = 8      # Wie viele Fotos pro Artikel geprueft werden
+CERTILOGO_TIME_BUDGET = 12.0  # Sekunden, danach Abbruch - Tempo geht vor
+CERTILOGO_REQUIRED = False    # True: nur noch Artikel MIT Code laut melden
 
 BLOCK_KEYWORDS = [
     "replica", "replika", "1:1", "aaa+", "batch", " reps", "reps ", "repbox",

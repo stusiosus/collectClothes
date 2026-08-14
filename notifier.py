@@ -3,6 +3,7 @@ import logging
 import html
 import os
 import re
+from certilogo import check_url as certilogo_check_url
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -77,11 +78,11 @@ def send_vinted_alert(item, clg_codes=None, silent=False, score=None, reasons=No
     caption += "\n"
 
     if clg_codes:
-        caption += "✅ <b>Certilogo Found:</b>\n"
+        caption += "✅ <b>Certilogo-Code gefunden:</b>\n"
         for code in clg_codes:
             code_esc = html.escape(code)
-            verify_url = html.escape(f"https://www.certilogo.com/code/qr/{code_esc}")
-            caption += f"- <code>{code_esc}</code>: <a href='{verify_url}'>👉 JETZT PRÜFEN</a>\n"
+            verify_url = html.escape(certilogo_check_url(code))
+            caption += f"🔖 <code>{code_esc}</code>: <a href='{verify_url}'>👉 JETZT PRÜFEN</a>\n"
 
     caption += f"\n<a href='{url_esc}'>🔗 View on Vinted</a>"
 
