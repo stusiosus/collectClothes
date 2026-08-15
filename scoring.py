@@ -19,6 +19,7 @@ from config import (
     GOOD_KEYWORDS,
     LOUD_THRESHOLD,
     MIN_SELLER_RATING,
+    MIN_PRICE_DELTA_PCT,
     MIN_SELLER_RATING_COUNT,
     QUIET_THRESHOLD,
     REJECT_SELLERS_WITHOUT_RATINGS,
@@ -33,6 +34,9 @@ LOUD, QUIET, REJECT = "loud", "quiet", "reject"
 # Best case a seller can contribute - used to skip the seller lookup for
 # listings that cannot reach the quiet threshold anyway.
 MAX_SELLER_POINTS = 25
+
+# Sentinel so a search can pass min_price_delta=None to switch the rule off.
+_UNSET = object()
 
 
 class Assessment:
@@ -88,8 +92,14 @@ def price_delta_pct(item, stats):
     return round((1 - price / median) * 100, 1), price
 
 
-def evaluate_listing(item, stats):
-    """Everything that can be judged without an extra API call."""
+def evaluate_listing(item, stats, min_price_delta=_UNSET):
+    """Everything that can be judged without an extra API call.
+
+    min_price_delta comes from the search (brands differ - see config), and
+    falls back to the global default when not given.
+    """
+    if min_price_delta is _UNSET:
+        min_price_delta = MIN_PRICE_DELTA_PCT
     result = Assessment()
     title = (item.get("title") or "").lower()
 
@@ -101,9 +111,16 @@ def evaluate_listing(item, stats):
     # --- price vs market ---------------------------------------------------
     delta, price = price_delta_pct(item, stats)
     if delta is None:
+        # Without a market median the rule cannot be applied - let the score
+        # decide instead of rejecting on a missing comparison.
         result.add(0, "kein Marktpreis-Vergleich verfügbar")
     else:
         median = stats["median"]
+        if min_price_delta is not None and delta < min_price_delta:
+            result.reject(f"nur {delta:.0f}% unter Median ({median:.0f} €), "
+                          f"gefordert sind {min_price_delta}%")
+            return result
+
         if delta >= 50:
             points = 45
         elif delta >= 35:

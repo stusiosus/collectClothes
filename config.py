@@ -21,7 +21,7 @@ CATALOGS = {
     "Jacken": 1206,     # Jacken & Mäntel
 }
 
-SIZE_IDS = [208, 209, 210]  # M, L, XL
+SIZE_IDS = [209, 210]  # L, XL (208 waere M)
 STATUS_IDS = [2, 3]         # Sehr gut / Gut
 CURRENCY = "EUR"
 
@@ -33,6 +33,15 @@ BLOCKED_COUNTRIES = {
     "Stone Island": ["FR"],
     "C.P. Company": ["FR"],
     "Fred Perry": [],
+}
+
+# Wie weit ein Angebot mindestens unter dem Marktpreis liegen muss.
+# Fred Perry ist deutlich enger bepreist als die Hype-Marken: bei -40% blieben
+# dort ueber alle drei Kategorien null Treffer uebrig, bei -25% sind es ein
+# paar echte. None schaltet die Regel fuer eine Marke ganz ab.
+MIN_PRICE_DELTA_PCT = 40  # Standard fuer alle Marken
+MIN_PRICE_DELTA_BY_BRAND = {
+    "Fred Perry": 25,
 }
 
 
@@ -48,6 +57,7 @@ def _search(brand, category, price_from, price_to):
         "price_to": price_to,
         "currency": CURRENCY,
         "blocked_countries": BLOCKED_COUNTRIES.get(brand, []),
+        "min_price_delta": MIN_PRICE_DELTA_BY_BRAND.get(brand, MIN_PRICE_DELTA_PCT),
     }
 
 
@@ -102,6 +112,9 @@ LOUD_THRESHOLD = 50     # >= this: normal alert with notification
 QUIET_THRESHOLD = 25    # >= this: silent alert; below: shadow log only
 MAX_ALERTS_PER_SELLER = 1   # Per round - stops fake shops from flooding you
 TOO_CHEAP_RATIO = 0.40  # Below 40% of the median a price is a fake signal
+
+# Die harte Preis-Untergrenze (MIN_PRICE_DELTA_PCT und die Ausnahmen pro Marke)
+# steht oben bei den Suchen, weil sie dort in jede Suche eingebaut wird.
 
 PRICE_INDEX_FILE = os.environ.get("PRICE_INDEX_FILE", "data/price_index.json")
 PRICE_INDEX_TTL = 6 * 3600    # Refresh the market median every 6h

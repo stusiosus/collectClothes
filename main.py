@@ -145,7 +145,7 @@ def process_search(client, search, store, seen_titles, priming, index, log):
             logger.info(f"[{search['name']}] skip {item_id}: seller already alerted this round")
             continue
 
-        assessment = evaluate_listing(item, stats)
+        assessment = evaluate_listing(item, stats, search.get("min_price_delta"))
         if assessment.rejected:
             logger.info(f"[{search['name']}] reject {item_id}: {assessment.rejected}")
             log_decision(log, search, item, assessment, REJECT, stats)
